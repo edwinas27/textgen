@@ -638,91 +638,103 @@ def detect_tool_call_format(template_str):
     return parsers, markers, False
 
 
+
+def _decode_json_candidates(candidate):
+    # LLMs may emit multiple JSON objects separated by line breaks.
+    if re.search(r"\}\s*\n\s*\{", candidate) is not None:
+        candidate = re.sub(r"\}\s*\n\s*\{", "},\n{", candidate)
+    if not candidate.strip().startswith("["):
+        candidate = "[" + candidate + "]"
+
+    try:
+        candidates = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+
+    return candidates if isinstance(candidates, list) else [candidates]
+
+
+def _parse_wrapped_tool_calls(answer, tool_names, pattern):
+    matches = []
+    start_pos = None
+    for match in re.finditer(pattern, answer, re.DOTALL):
+        if match.group(2) is None:
+            continue
+
+        candidate = re.sub(r"^```(json|xml|python[^\n]*)\n", "", match.group(2).strip())
+        candidate = re.sub(r"```$", "", candidate.strip())
+        candidate = re.sub(pattern, r"\2", candidate.strip(), flags=re.DOTALL)
+        candidates = _decode_json_candidates(candidate)
+        if candidates is None:
+            continue
+
+        for candidate_dict in candidates:
+            checked_candidate = check_and_sanitize_tool_call_candidate(candidate_dict, tool_names)
+            if checked_candidate is not None:
+                if start_pos is None:
+                    start_pos = match.start()
+                matches.append(checked_candidate)
+
+    return matches, start_pos
+
+
+def _parse_plain_json_tool_calls(answer, tool_names):
+    candidates = _decode_json_candidates(answer)
+    if candidates is None:
+        return []
+
+    matches = []
+    for candidate_dict in candidates:
+        if not isinstance(candidate_dict, dict):
+            continue
+        checked_candidate = check_and_sanitize_tool_call_candidate(candidate_dict, tool_names)
+        if checked_candidate is not None:
+            matches.append(checked_candidate)
+    return matches
+
+
+def _parse_generic_tool_calls(answer, tool_names):
+    matches = []
+    start_pos = None
+    patterns = [r"(```[^\n]*)\n(.*?)```", r"<([^>]+)>(.*?)</\1>"]
+
+    for pattern in patterns:
+        wrapped_matches, wrapped_start = _parse_wrapped_tool_calls(answer, tool_names, pattern)
+        if start_pos is None:
+            start_pos = wrapped_start
+        matches.extend(wrapped_matches)
+
+        # Last resort: the model may have emitted plain JSON without tags.
+        if not matches:
+            matches.extend(_parse_plain_json_tool_calls(answer, tool_names))
+
+    return matches, start_pos
+
+
+def _format_tool_call_result(matches, start_pos, original_answer, reasoning_offset, return_prefix):
+    if return_prefix:
+        prefix = original_answer[:start_pos + reasoning_offset] if matches and start_pos is not None else ''
+        return matches, prefix
+    return matches
+
+
 def parse_tool_call(answer: str, tool_names: list[str], return_prefix: bool = False, parsers: list = None):
     # Strip thinking blocks so tool-call syntax inside <think> is ignored.
     original_answer = answer
     _, answer = extract_reasoning(answer)
     # Reasoning extraction returns empty content when GPT-OSS internal
     # markup (<|start|>assistant…) follows the thinking block without a
-    # content tag.  Fall back to the full text so tool-call markers can
-    # be found.
+    # content tag. Fall back to the full text so tool-call markers can be found.
     if not answer.strip():
         answer = original_answer
         reasoning_offset = 0
     else:
         reasoning_offset = len(original_answer) - len(answer)
 
-    matches = []
-    start_pos = None
-
-    def _return(matches, start_pos):
-        if return_prefix:
-            prefix = original_answer[:start_pos + reasoning_offset] if matches and start_pos is not None else ''
-            return matches, prefix
-        return matches
-
-    # Try specialized parsers.
     for parser in (parsers if parsers is not None else ALL_PARSERS):
         matches, start_pos = parser(answer, tool_names)
         if matches:
-            return _return(matches, start_pos)
+            return _format_tool_call_result(matches, start_pos, original_answer, reasoning_offset, return_prefix)
 
-    # Generic fallback: regex pattern to find the JSON content wrapped in <function>, <tools>, <tool_call>, and other tags observed from various models
-    patterns = [r"(```[^\n]*)\n(.*?)```", r"<([^>]+)>(.*?)</\1>"]
-
-    for pattern in patterns:
-        for match in re.finditer(pattern, answer, re.DOTALL):
-            if match.group(2) is None:
-                continue
-            # remove backtick wraps if present
-            candidate = re.sub(r"^```(json|xml|python[^\n]*)\n", "", match.group(2).strip())
-            candidate = re.sub(r"```$", "", candidate.strip())
-            # unwrap inner tags
-            candidate = re.sub(pattern, r"\2", candidate.strip(), flags=re.DOTALL)
-            # llm might have generated multiple json objects separated by linebreaks, check for this pattern and try parsing each object individually
-            if re.search(r"\}\s*\n\s*\{", candidate) is not None:
-                candidate = re.sub(r"\}\s*\n\s*\{", "},\n{", candidate)
-            if not candidate.strip().startswith("["):
-                candidate = "[" + candidate + "]"
-
-            candidates = []
-            try:
-                # parse the candidate JSON into a dictionary
-                candidates = json.loads(candidate)
-                if not isinstance(candidates, list):
-                    candidates = [candidates]
-            except json.JSONDecodeError:
-                # Ignore invalid JSON silently
-                continue
-
-            for candidate_dict in candidates:
-                checked_candidate = check_and_sanitize_tool_call_candidate(candidate_dict, tool_names)
-                if checked_candidate is not None:
-                    if start_pos is None:
-                        start_pos = match.start()
-                    matches.append(checked_candidate)
-
-        # last resort if nothing has been mapped: LLM might have produced plain json tool call without xml-like tags
-        if len(matches) == 0:
-            try:
-                candidate = answer
-                # llm might have generated multiple json objects separated by linebreaks, check for this pattern and try parsing each object individually
-                if re.search(r"\}\s*\n\s*\{", candidate) is not None:
-                    candidate = re.sub(r"\}\s*\n\s*\{", "},\n{", candidate)
-                if not candidate.strip().startswith("["):
-                    candidate = "[" + candidate + "]"
-                # parse the candidate JSON into a dictionary
-                candidates = json.loads(candidate)
-                if not isinstance(candidates, list):
-                    candidates = [candidates]
-                for candidate_dict in candidates:
-                    if not isinstance(candidate_dict, dict):
-                        continue
-                    checked_candidate = check_and_sanitize_tool_call_candidate(candidate_dict, tool_names)
-                    if checked_candidate is not None:
-                        matches.append(checked_candidate)
-            except json.JSONDecodeError:
-                # Ignore invalid JSON silently
-                pass
-
-    return _return(matches, start_pos)
+    matches, start_pos = _parse_generic_tool_calls(answer, tool_names)
+    return _format_tool_call_result(matches, start_pos, original_answer, reasoning_offset, return_prefix)

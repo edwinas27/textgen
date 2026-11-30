@@ -24,8 +24,48 @@ def apply_settings(extension, name):
             extension.params[param] = shared.settings[_id]
 
 
+def _load_extension(name, user_script_path):
+    if user_script_path.exists():
+        spec = importlib.util.spec_from_file_location(
+            f"user_ext_{name}",
+            str(user_script_path)
+        )
+        extension = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = extension
+        spec.loader.exec_module(extension)
+        return extension
+
+    return importlib.import_module(f"extensions.{name}.script")
+
+
+def _initialize_extension(extension, name):
+    if extension in setup_called:
+        return
+
+    apply_settings(extension, name)
+    if hasattr(extension, "setup"):
+        extension.setup()
+    setup_called.add(extension)
+
+
+def _log_missing_extension_requirements(name, user_script_path):
+    extension_location = user_script_path.parent if user_script_path.exists() else Path('extensions') / name
+    windows_path = str(extension_location).replace('/', '\\')
+    logger.error(
+        f"Could not import the requirements for '{name}'. Make sure to install the requirements for the extension.\n\n"
+        f"* To install requirements automatically, launch the update_wizard script for your OS and:\n\n"
+        f"1. Choose option B (Install/update extensions requirements)\n"
+        f"2. Select '{name}' from the extension list\n\n"
+        f"* To install requirements manually, launch the cmd script for your OS and paste the following command:\n\n"
+        f"Linux / Mac:\n\n"
+        f"pip install -r {extension_location}/requirements.txt --upgrade\n\n"
+        f"Windows:\n\n"
+        f"pip install -r {windows_path}\\requirements.txt --upgrade\n"
+    )
+
+
 def load_extensions():
-    global state, setup_called
+    global state
     state = {}
 
     for i, name in enumerate(shared.args.extensions):
@@ -37,44 +77,16 @@ def load_extensions():
         try:
             # Prefer user extension, fall back to system extension
             user_script_path = shared.user_data_dir / 'extensions' / name / 'script.py'
-            if user_script_path.exists():
-                spec = importlib.util.spec_from_file_location(
-                    f"user_ext_{name}",
-                    str(user_script_path)
-                )
-                extension = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = extension
-                spec.loader.exec_module(extension)
-            else:
-                extension = importlib.import_module(f"extensions.{name}.script")
-
-            if extension not in setup_called:
-                apply_settings(extension, name)
-                if hasattr(extension, "setup"):
-                    extension.setup()
-                setup_called.add(extension)
-
+            extension = _load_extension(name, user_script_path)
+            _initialize_extension(extension, name)
             state[name] = [True, i, extension]  # Store extension object
 
         except ModuleNotFoundError:
-            extension_location = shared.user_data_dir / 'extensions' / name if user_script_path.exists() else Path('extensions') / name
-            windows_path = str(extension_location).replace('/', '\\')
-            logger.error(
-                f"Could not import the requirements for '{name}'. Make sure to install the requirements for the extension.\n\n"
-                f"* To install requirements automatically, launch the update_wizard script for your OS and:\n\n"
-                f"1. Choose option B (Install/update extensions requirements)\n"
-                f"2. Select '{name}' from the extension list\n\n"
-                f"* To install requirements manually, launch the cmd script for your OS and paste the following command:\n\n"
-                f"Linux / Mac:\n\n"
-                f"pip install -r {extension_location}/requirements.txt --upgrade\n\n"
-                f"Windows:\n\n"
-                f"pip install -r {windows_path}\\requirements.txt --upgrade\n"
-            )
+            _log_missing_extension_requirements(name, user_script_path)
             raise
 
         except Exception:
             logger.exception(f'Failed to load the extension "{name}".')
-
 
 # This iterator returns the extensions in the order specified in the command-line
 def iterator():
