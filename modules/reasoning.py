@@ -15,6 +15,104 @@ THINKING_FORMATS = [
 ]
 
 
+def _find_thinking_start(text, start_tag, end_tag, esc):
+    """Find the beginning of a thinking block.
+
+    Returns the position after the start tag, or None if not found.
+    Returns -1 when a partial start tag is detected during streaming.
+    """
+    if start_tag is None:
+        if text.find(esc(end_tag)) == -1:
+            return None
+        return 0
+
+    start_esc = esc(start_tag)
+    start_pos = text.find(start_esc)
+
+    if start_pos == -1:
+        stripped = text.strip()
+        if stripped and start_esc.startswith(stripped):
+            return -1
+        return None
+
+    return start_pos + len(start_esc)
+
+
+def _find_content_start(text, end_pos, end_esc, content_esc, esc):
+    """Determine where the final answer content begins."""
+    if content_esc:
+        content_pos = text.find(content_esc, end_pos)
+
+        if content_pos != -1:
+            return content_pos + len(content_esc)
+
+        remainder = text[end_pos + len(end_esc):].lstrip()
+        framing_token = esc('<|start|>')
+
+        if (
+            not remainder
+            or remainder.startswith(framing_token)
+            or framing_token.startswith(remainder)
+        ):
+            return len(text)
+
+    return end_pos + len(end_esc)
+
+
+def _extract_thinking_format(text, start_tag, end_tag, content_tag, esc):
+    """Extract reasoning and final content using one thinking format."""
+    end_esc = esc(end_tag)
+    content_esc = esc(content_tag) if content_tag else None
+
+    thought_start = _find_thinking_start(text, start_tag, end_tag, esc)
+
+    if thought_start is None:
+        return None
+
+    if thought_start == -1:
+        return '', ''
+
+    end_pos = text.find(end_esc, thought_start)
+
+    if end_pos == -1:
+        if content_esc:
+            content_pos = text.find(content_esc, thought_start)
+
+            if content_pos != -1:
+                thought_end = content_pos
+                content_start = content_pos + len(content_esc)
+            else:
+                thought_end = len(text)
+                content_start = len(text)
+        else:
+            thought_end = len(text)
+            content_start = len(text)
+    else:
+        thought_end = end_pos
+        content_start = _find_content_start(text, end_pos, end_esc, content_esc, esc)
+
+    return (text[thought_start:thought_end], text[content_start:].lstrip())
+
+
+def _extract_standalone_final_marker(text, esc):
+    """Extract content following a standalone GPT-OSS final marker."""
+    markers = [
+        '<|start|>assistant<|channel|>final<|message|>',
+        '<|channel|>final<|message|>'
+    ]
+
+    for marker in markers:
+        marker_esc = esc(marker)
+        pos = text.find(marker_esc)
+
+        if pos != -1:
+            before = text[:pos].strip()
+            after = text[pos + len(marker_esc):]
+            return before if before else None, after
+
+    return None
+
+
 def extract_reasoning(text, html_escaped=False):
     """Extract reasoning/thinking blocks from the beginning of a string.
 
@@ -30,73 +128,14 @@ def extract_reasoning(text, html_escaped=False):
     esc = html_module.escape if html_escaped else lambda s: s
 
     for start_tag, end_tag, content_tag in THINKING_FORMATS:
-        end_esc = esc(end_tag)
-        content_esc = esc(content_tag) if content_tag else None
+        result = _extract_thinking_format(text, start_tag, end_tag, content_tag, esc)
 
-        if start_tag is None:
-            # End-only format: require end tag, start from beginning
-            end_pos = text.find(end_esc)
-            if end_pos == -1:
-                continue
-            thought_start = 0
-        else:
-            # Normal format: require start tag
-            start_esc = esc(start_tag)
-            start_pos = text.find(start_esc)
-            if start_pos == -1:
-                # During streaming, the start tag may be arriving partially.
-                # If the text is a prefix of a start tag, return empty content
-                # to prevent the partial tag from leaking.
-                stripped = text.strip()
-                if stripped and start_esc.startswith(stripped):
-                    return '', ''
-                continue
-            thought_start = start_pos + len(start_esc)
-            end_pos = text.find(end_esc, thought_start)
+        if result is not None:
+            return result
 
-        if end_pos == -1:
-            # End tag missing - check if content tag can serve as fallback
-            if content_esc:
-                content_pos = text.find(content_esc, thought_start)
-                if content_pos != -1:
-                    thought_end = content_pos
-                    content_start = content_pos + len(content_esc)
-                else:
-                    thought_end = len(text)
-                    content_start = len(text)
-            else:
-                thought_end = len(text)
-                content_start = len(text)
-        else:
-            thought_end = end_pos
-            if content_esc:
-                content_pos = text.find(content_esc, end_pos)
-                if content_pos != -1:
-                    content_start = content_pos + len(content_esc)
-                else:
-                    # Content tag not present yet.  In GPT-OSS the region
-                    # between <|end|> and the content tag contains internal
-                    # markup (<|start|>assistant…) that must not be shown.
-                    # Suppress it to prevent tag leaks during streaming.
-                    remainder = text[end_pos + len(end_esc):].lstrip()
-                    framing_token = esc('<|start|>')
-                    if not remainder or remainder.startswith(framing_token) or framing_token.startswith(remainder):
-                        content_start = len(text)
-                    else:
-                        content_start = end_pos + len(end_esc)
-            else:
-                content_start = end_pos + len(end_esc)
+    result = _extract_standalone_final_marker(text, esc)
 
-        return text[thought_start:thought_end], text[content_start:].lstrip()
-
-    # Handle standalone GPT-OSS final channel marker without a preceding
-    # analysis/commentary block (the model skipped thinking entirely).
-    for marker in ['<|start|>assistant<|channel|>final<|message|>', '<|channel|>final<|message|>']:
-        marker_esc = esc(marker)
-        pos = text.find(marker_esc)
-        if pos != -1:
-            before = text[:pos].strip()
-            after = text[pos + len(marker_esc):]
-            return (before if before else None), after
+    if result is not None:
+        return result
 
     return None, text
