@@ -19,12 +19,57 @@ def load_model_if_idle_unloaded():
         last_generation_time = time.time()
 
 
+DEFAULT_CTX_SIZE = 8192
+BACKEND_CONTEXT_PREFIXES = ('exllama', 'tensorrt')
+MULTIMODAL_LOADERS = ('exllamav3', 'llama.cpp')
+
+
 def load_model(model_name, loader=None):
     logger.info(f"Loading \"{model_name}\"")
     t0 = time.time()
 
     shared.is_seq2seq = False
     shared.model_name = model_name
+    metadata = get_model_metadata(model_name)
+    loader = _resolve_loader(loader, metadata)
+    _prepare_backend(loader)
+
+    model, tokenizer = _with_tokenizer(loader, model_name)
+    if model is None:
+        return None, None
+
+    _apply_model_settings(model, loader, metadata)
+
+    logger.info(f"Loaded \"{model_name}\" in {(time.time()-t0):.2f} seconds.")
+    logger.info(f"LOADER: \"{loader}\"")
+    logger.info(f"CONTEXT LENGTH: {shared.settings['truncation_length']}")
+    return model, tokenizer
+
+
+def _resolve_loader(loader, metadata):
+    """Priority: explicit argument, then --loader, then model metadata."""
+    if loader is not None:
+        return loader
+    if shared.args.loader is not None:
+        return shared.args.loader
+    if metadata['loader'] is None:
+        logger.error('The path to the model does not exist. Exiting.')
+        raise ValueError
+    return metadata['loader']
+
+
+def _prepare_backend(loader):
+    if loader != 'llama.cpp' and 'sampler_hijack' not in sys.modules:
+        from modules import sampler_hijack
+        sampler_hijack.hijack_samplers()
+
+    shared.args.loader = loader
+    if loader != 'llama.cpp' and shared.args.ctx_size == 0:
+        shared.args.ctx_size = DEFAULT_CTX_SIZE
+
+
+def _with_tokenizer(loader, model_name):
+    """Some loaders return (model, tokenizer), others only the model."""
     load_func_map = {
         'llama.cpp': llama_cpp_server_loader,
         'Transformers': transformers_loader,
@@ -32,52 +77,36 @@ def load_model(model_name, loader=None):
         'ExLlamav3': ExLlamav3_loader,
         'TensorRT-LLM': TensorRT_LLM_loader,
     }
-
-    metadata = get_model_metadata(model_name)
-    if loader is None:
-        if shared.args.loader is not None:
-            loader = shared.args.loader
-        else:
-            loader = metadata['loader']
-            if loader is None:
-                logger.error('The path to the model does not exist. Exiting.')
-                raise ValueError
-
-    if loader != 'llama.cpp' and 'sampler_hijack' not in sys.modules:
-        from modules import sampler_hijack
-        sampler_hijack.hijack_samplers()
-
-    shared.args.loader = loader
-    if loader != 'llama.cpp' and shared.args.ctx_size == 0:
-        shared.args.ctx_size = 8192
-
     output = load_func_map[loader](model_name)
-    if type(output) is tuple:
-        model, tokenizer = output
-    else:
-        model = output
-        if model is not None:
-            from modules.transformers_loader import load_tokenizer
-            tokenizer = load_tokenizer(model_name)
-
-    if model is None:
+    if isinstance(output, tuple):
+        return output
+    if output is None:
         return None, None
 
+    from modules.transformers_loader import load_tokenizer
+    return output, load_tokenizer(model_name)
+
+
+def _apply_model_settings(model, loader, metadata):
     shared.settings.update({k: v for k, v in metadata.items() if k in shared.settings})
-    if loader.lower().startswith('exllama') or loader.lower().startswith('tensorrt') or loader == 'llama.cpp':
-        if shared.args.ctx_size > 0:
-            shared.settings['truncation_length'] = shared.args.ctx_size
-        elif loader == 'llama.cpp' and hasattr(model, 'n_ctx') and model.n_ctx:
-            shared.settings['truncation_length'] = model.n_ctx
+    _apply_truncation_length(model, loader)
+    shared.is_multimodal = _detect_multimodal(model, loader)
 
-    shared.is_multimodal = False
-    if loader.lower() in ('exllamav3', 'llama.cpp') and hasattr(model, 'is_multimodal'):
-        shared.is_multimodal = model.is_multimodal()
 
-    logger.info(f"Loaded \"{model_name}\" in {(time.time()-t0):.2f} seconds.")
-    logger.info(f"LOADER: \"{loader}\"")
-    logger.info(f"CONTEXT LENGTH: {shared.settings['truncation_length']}")
-    return model, tokenizer
+def _apply_truncation_length(model, loader):
+    if not (loader.lower().startswith(BACKEND_CONTEXT_PREFIXES) or loader == 'llama.cpp'):
+        return
+
+    if shared.args.ctx_size > 0:
+        shared.settings['truncation_length'] = shared.args.ctx_size
+    elif loader == 'llama.cpp' and getattr(model, 'n_ctx', None):
+        shared.settings['truncation_length'] = model.n_ctx
+
+
+def _detect_multimodal(model, loader):
+    if loader.lower() in MULTIMODAL_LOADERS and hasattr(model, 'is_multimodal'):
+        return model.is_multimodal()
+    return False
 
 
 def llama_cpp_server_loader(model_name):
