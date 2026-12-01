@@ -108,35 +108,51 @@ def read_hex(s):
 
 
 def parse_char(src):
-    """
-    parse the leading char from the input string
-    :param src:
-    :return: char, remaining_src
-    """
-
-    # if we have a backslash, it's maybe an escape
-    if src[0] == "\\":
-        esc = src[1]
-        if esc == "x":
-            return read_hex(src[2:4]), src[4:]
-        elif esc == "u":
-            return read_hex(src[2:6]), src[6:]
-        elif esc == "U":
-            return read_hex(src[2:10]), src[10:]
-        elif esc in ('"', "[", "]", "\\", "-"):
-            return esc, src[2:]
-        elif esc == "r":
-            return "\r", src[2:]
-        elif esc == "n":
-            return "\n", src[2:]
-        elif esc == "t":
-            return "\t", src[2:]
-        elif esc == "\\":
-            return "\\", src[2:]
-        raise RuntimeError("unknown escape at " + src)
-    elif src:
+    if not src:
+        raise RuntimeError("unexpected end of input")
+    if src[0] != "\\":
         return src[0], src[1:]
-    raise RuntimeError("unexpected end of input")
+    if len(src) < 2:
+        raise RuntimeError("incomplete escape sequence")
+
+    esc = src[1]
+    simple_escapes = {
+        '"': '"',
+        "[": "[",
+        "]": "]",
+        "-": "-",
+        "\\": "\\",
+        "r": "\r",
+        "n": "\n",
+        "t": "\t",
+    }
+
+    if esc in simple_escapes:
+        return simple_escapes[esc], src[2:]
+
+    hex_lengths = {
+        "x": 2,
+        "u": 4,
+        "U": 8,
+    }
+
+    if esc in hex_lengths:
+        length = hex_lengths[esc]
+        
+        end = 2 + length
+        if len(src) < end:
+            raise RuntimeError(f"incomplete hexadecimal escape: {src}")
+
+        hex_value = src[2:end]
+
+        try:
+            char = chr(int(hex_value, 16))
+        except ValueError:
+            raise RuntimeError(f"invalid hexadecimal escape: {src}") from None
+
+        return char, src[end:]
+
+    raise RuntimeError(f"unknown escape: {src}")
 
 
 def parse_sequence(state, src, rule_name, outbuf, is_nested):
