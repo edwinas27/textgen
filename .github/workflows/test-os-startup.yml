@@ -17,14 +17,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            req_file: requirements_cpu_only.txt
-            start_cmd: python server.py --cpu
+            req_file: requirements/full/requirements_cpu_only.txt
           - os: windows-latest
-            req_file: requirements_cpu_only.txt
-            start_cmd: python server.py --cpu
+            req_file: requirements/full/requirements_cpu_only.txt
           - os: macos-latest
-            req_file: requirements_apple_silicon.txt
-            start_cmd: python server.py --cpu
+            req_file: requirements/full/requirements_apple_silicon.txt
 
     steps:
       - name: Checkout repository
@@ -42,30 +39,4 @@ jobs:
           pip install --no-cache-dir -r ${{ matrix.req_file }}
 
       - name: Verify application startup
-        shell: bash
-        run: |
-          # Start the application in the background and capture logs
-          ${{ matrix.start_cmd }} > app.log 2>&1 &
-          APP_PID=$!
-
-          # Poll localhost:7860 for up to 60 seconds
-          for i in {1..30}; do
-            if ! kill -0 $APP_PID 2>/dev/null; then
-              echo "Error: Application exited unexpectedly."
-              cat app.log
-              exit 1
-            fi
-
-            if curl -fsS http://127.0.0.1:7860 > /dev/null; then
-              echo "Success: Application is running and responding on port 7860."
-              kill $APP_PID 2>/dev/null || true
-              exit 0
-            fi
-
-            sleep 2
-          done
-
-          echo "Error: Timed out waiting for the application to respond."
-          cat app.log
-          kill $APP_PID 2>/dev/null || true
-          exit 1
+        run: python .github/scripts/check_startup.py
