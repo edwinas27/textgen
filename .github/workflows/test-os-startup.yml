@@ -1,0 +1,42 @@
+name: Cross-OS Startup Test
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-startup:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            req_file: requirements/full/requirements_cpu_only.txt
+          - os: windows-latest
+            req_file: requirements/full/requirements_cpu_only.txt
+          - os: macos-latest
+            req_file: requirements/full/requirements_apple_silicon.txt
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (${{ matrix.req_file }})
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r ${{ matrix.req_file }}
+
+      - name: Verify application startup
+        run: python .github/scripts/check_startup.py
